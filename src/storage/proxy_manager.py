@@ -200,9 +200,28 @@ class ProxyManager:
             return []
 
     @staticmethod
-    def save_proxies(file_path: Path, proxies: Iterable[str]) -> None:
-        """Write unique proxies to file atomically."""
+    def _save_lines_atomic(file_path: Path, lines: Iterable[str]) -> None:
+        """Write text lines to file atomically."""
         file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = file_path.with_suffix(".tmp")
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                for line in lines:
+                    f.write(f"{line}\n")
+            if os.name == "nt" and file_path.exists():
+                file_path.unlink()
+            tmp_path.rename(file_path)
+        except Exception as exc:
+            LOGGER.error(f"Failed to save file {file_path}: {exc}")
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+
+    @classmethod
+    def save_proxies(cls, file_path: Path, proxies: Iterable[str]) -> None:
+        """Write unique proxies to file atomically."""
         unique_proxies = []
         seen = set()
         for p in proxies:
@@ -210,22 +229,40 @@ class ProxyManager:
             if clean and clean not in seen:
                 seen.add(clean)
                 unique_proxies.append(clean)
+        cls._save_lines_atomic(file_path, unique_proxies)
 
-        tmp_path = file_path.with_suffix(".tmp")
+    @staticmethod
+    def _extract_proxy_from_bad_line(line: str) -> Optional[str]:
+        """Extract canonical proxy key from bad_proxies.txt line formats."""
+        raw = line.strip()
+        if not raw or raw.startswith("#"):
+            return None
+        if "|" in raw:
+            parts = [p.strip() for p in raw.split("|")]
+            if len(parts) >= 2:
+                if AdsPowerClient.parse_proxy_string(parts[1]):
+                    return parts[1]
+                if AdsPowerClient.parse_proxy_string(parts[0]):
+                    return parts[0]
+                return parts[1] or None
+        clean = raw.split("#", 1)[0].strip()
+        return clean or None
+
+    @classmethod
+    def load_bad_proxy_entries(cls, file_path: Path) -> Dict[str, str]:
+        """Load bad_proxies.txt as ordered map {proxy_str: full_line} without duplicates."""
+        if not file_path.exists():
+            return {}
+        entries: Dict[str, str] = {}
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                for p in unique_proxies:
-                    f.write(f"{p}\n")
-            if os.name == "nt" and file_path.exists():
-                file_path.unlink()
-            tmp_path.rename(file_path)
+            for line in file_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                proxy_key = cls._extract_proxy_from_bad_line(stripped)
+                if proxy_key:
+                    entries[proxy_key] = stripped
         except Exception as exc:
-            LOGGER.error(f"Failed to save proxies to {file_path}: {exc}")
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except Exception:
-                    pass
+            LOGGER.warning(f"Could not load bad proxies from {file_path}: {exc}")
+        return entries
 
     @classmethod
     def smart_append_and_merge(cls, file_path: Path, new_proxies: Iterable[str]) -> int:
@@ -432,9 +469,9 @@ class ProxyManager:
     ) -> Dict[str, List[ProxyCheckResult]]:
         """
         Executes pre-flight check on an entire list of proxies using async semaphore.
-        Sorts into Good, Slow, and Bad categories and saves to corresponding files.
+        Sorts into Good, Slow, and Bad categories and reconciles pool files.
         """
-        clean_proxies = [p.strip() for p in proxies if p.strip()]
+        clean_proxies = list(dict.fromkeys(p.strip() for p in proxies if p.strip()))
         total = len(clean_proxies)
         if total == 0:
             return {"good": [], "slow": [], "bad": []}
@@ -462,28 +499,21 @@ class ProxyManager:
         slow_results = [r for r in results if r.status == "SLOW"]
         bad_results = [r for r in results if r.status == "BAD"]
 
-        # Smart merge good proxies
-        if good_results:
-            self.smart_append_and_merge(
-                self.good_proxies_file, [r.proxy for r in good_results]
-            )
-
-        # Smart merge slow proxies
-        if slow_results:
-            self.smart_append_and_merge(
-                self.slow_proxies_file, [r.proxy for r in slow_results]
-            )
-
-        # Record bad proxies
-        if bad_results:
-            self._record_bad_proxies_batch(bad_results)
+        reconcile_summary = self.reconcile_preflight_results(
+            good_results=good_results,
+            slow_results=slow_results,
+            bad_results=bad_results,
+        )
 
         # Refresh in-memory pools
         self.reload_pools()
 
         LOGGER.info(
             f"Pre-flight check completed ({total} proxies): "
-            f"Good: {len(good_results)}, Slow: {len(slow_results)}, Bad: {len(bad_results)}"
+            f"Good: {len(good_results)}, Slow: {len(slow_results)}, Bad: {len(bad_results)} | "
+            f"Reconciled: -{reconcile_summary['removed_from_good']} from good, "
+            f"-{reconcile_summary['removed_from_slow']} from slow, "
+            f"-{reconcile_summary['removed_from_bad']} from bad."
         )
 
         return {
@@ -492,15 +522,82 @@ class ProxyManager:
             "bad": bad_results,
         }
 
+    def reconcile_preflight_results(
+        self,
+        good_results: List[ProxyCheckResult],
+        slow_results: List[ProxyCheckResult],
+        bad_results: List[ProxyCheckResult],
+    ) -> Dict[str, int]:
+        """
+        Smart Reconcile (Option A): redistribute only proxies checked in this run across
+        good, slow, and bad files while preserving unchecked proxies and avoiding duplicates.
+        """
+        good_list = list(dict.fromkeys(r.proxy.strip() for r in good_results if r.proxy.strip()))
+        slow_list = list(dict.fromkeys(r.proxy.strip() for r in slow_results if r.proxy.strip()))
+        bad_list = [r for r in bad_results if r.proxy.strip()]
+
+        good_set = set(good_list)
+        slow_set = set(slow_list)
+        bad_set = {r.proxy.strip() for r in bad_list}
+
+        # 1. Reconcile good_proxies_file: drop checked proxies that became SLOW or BAD
+        existing_good = self.load_proxies(self.good_proxies_file)
+        filtered_good = [p for p in existing_good if p not in slow_set and p not in bad_set]
+        removed_from_good = len(existing_good) - len(filtered_good)
+        good_seen = set(filtered_good)
+        merged_good = list(filtered_good)
+        for p in good_list:
+            if p not in good_seen:
+                good_seen.add(p)
+                merged_good.append(p)
+        if self.good_proxies_file.exists() or merged_good:
+            self.save_proxies(self.good_proxies_file, merged_good)
+
+        # 2. Reconcile slow_proxies_file: drop checked proxies that became GOOD or BAD
+        existing_slow = self.load_proxies(self.slow_proxies_file)
+        filtered_slow = [p for p in existing_slow if p not in good_set and p not in bad_set]
+        removed_from_slow = len(existing_slow) - len(filtered_slow)
+        slow_seen = set(filtered_slow)
+        merged_slow = list(filtered_slow)
+        for p in slow_list:
+            if p not in slow_seen:
+                slow_seen.add(p)
+                merged_slow.append(p)
+        if self.slow_proxies_file.exists() or merged_slow:
+            self.save_proxies(self.slow_proxies_file, merged_slow)
+
+        # 3. Reconcile bad_proxies_file: remove recovered (GOOD/SLOW), upsert BAD without duplicates
+        bad_entries = self.load_bad_proxy_entries(self.bad_proxies_file)
+        removed_from_bad = 0
+        for recovered in list(bad_entries.keys()):
+            if recovered in good_set or recovered in slow_set:
+                del bad_entries[recovered]
+                removed_from_bad += 1
+
+        for r in bad_list:
+            clean = r.proxy.strip()
+            bad_entries[clean] = f"{r.timestamp} | {clean} | Reason: {r.error or 'High latency / failed'}"
+
+        if self.bad_proxies_file.exists() or bad_entries:
+            self._save_lines_atomic(self.bad_proxies_file, bad_entries.values())
+
+        return {
+            "removed_from_good": removed_from_good,
+            "removed_from_slow": removed_from_slow,
+            "removed_from_bad": removed_from_bad,
+        }
+
     def _record_bad_proxies_batch(self, bad_results: List[ProxyCheckResult]) -> None:
-        """Append bad proxies with error reasons to bad_proxies_file."""
-        self.bad_proxies_file.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(self.bad_proxies_file, "a", encoding="utf-8") as f:
-                for r in bad_results:
-                    f.write(f"{r.timestamp} | {r.proxy} | Reason: {r.error or 'High latency / failed'}\n")
-        except Exception as exc:
-            LOGGER.warning(f"Could not record bad proxies batch: {exc}")
+        """Upsert bad proxies with error reasons to bad_proxies_file without duplicates."""
+        if not bad_results:
+            return
+        entries = self.load_bad_proxy_entries(self.bad_proxies_file)
+        for r in bad_results:
+            clean = r.proxy.strip()
+            if not clean:
+                continue
+            entries[clean] = f"{r.timestamp} | {clean} | Reason: {r.error or 'High latency / failed'}"
+        self._save_lines_atomic(self.bad_proxies_file, entries.values())
 
     # -------------------------------------------------------------------------
     # 5. Collision Prevention & Real-time Allocation
@@ -587,7 +684,7 @@ class ProxyManager:
         """Return counts of available, in-use, and total proxies across pools."""
         total_good = len(self.load_proxies(self.good_proxies_file))
         total_slow = len(self.load_proxies(self.slow_proxies_file))
-        total_bad = len(self.load_proxies(self.bad_proxies_file))
+        total_bad = len(self.load_bad_proxy_entries(self.bad_proxies_file))
 
         return {
             "good_available": len(self.available_good_proxies),

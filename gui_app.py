@@ -2635,11 +2635,11 @@ class EtixGuiApp(ctk.CTk):
         good = ProxyManager.load_proxies(self.proxy_manager.good_proxies_file)
         slow = ProxyManager.load_proxies(self.proxy_manager.slow_proxies_file)
         bad_text = ""
-        bad_count = 0
+        bad_entries = ProxyManager.load_bad_proxy_entries(self.proxy_manager.bad_proxies_file)
+        bad_count = len(bad_entries)
         if self.proxy_manager.bad_proxies_file.exists():
             try:
                 bad_text = self.proxy_manager.bad_proxies_file.read_text(encoding="utf-8", errors="ignore")
-                bad_count = len([l for l in bad_text.splitlines() if l.strip()])
             except Exception:
                 pass
 
@@ -2885,7 +2885,8 @@ class EtixGuiApp(ctk.CTk):
                     self._refresh_proxy_tab_data()
                     self._log(
                         f"⚡ Pre-flight проверка завершена ({total} прокси): "
-                        f"Good: {good_count}, Slow: {slow_count}, Bad: {bad_count}."
+                        f"Good: {good_count}, Slow: {slow_count}, Bad: {bad_count}. "
+                        f"Списки синхронизированы (нерабочие/медленные удалены из good_proxies.txt)."
                     )
                     messagebox.showinfo(
                         "Pre-flight проверка завершена",
@@ -2893,7 +2894,8 @@ class EtixGuiApp(ctk.CTk):
                         f"✅ Быстрые (Good <1.5s): {good_count} шт.\n"
                         f"⚠️ Резервные (Slow 1.5–2.5s): {slow_count} шт.\n"
                         f"❌ Нерабочие (Bad >2.5s): {bad_count} шт.\n\n"
-                        f"Списки сохранены в data/good_proxies.txt и data/slow_proxies.txt.",
+                        f"Файлы синхронизированы: медленные и нерабочие прокси удалены из data/good_proxies.txt,\n"
+                        f"списки сохранены в data/good_proxies.txt, data/slow_proxies.txt и data/bad_proxies.txt.",
                     )
 
                 elif kind == "proxy_pool_slow_transition":

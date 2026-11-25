@@ -213,6 +213,127 @@ socks5://proxyuser:proxypass@192.168.1.1:1080
         self.assertIn(p2, bad_text)
         self.assertIn("Banned by DataDome", bad_text)
 
+    async def test_preflight_smart_reconcile_removes_bad_and_slow_from_good_and_preserves_unchecked(self):
+        """Smart Reconcile moves checked proxies across pools, preserves unchecked, and deduplicates bad."""
+        self.good_file.write_text(
+            "10.0.0.1:8000:u:p\n10.0.0.2:8000:u:p\n10.0.0.3:8000:u:p\n10.0.0.99:8000:u:p\n",
+            encoding="utf-8",
+        )
+        self.slow_file.write_text(
+            "20.0.0.1:8000:u:p\n20.0.0.2:8000:u:p\n20.0.0.99:8000:u:p\n",
+            encoding="utf-8",
+        )
+        self.bad_file.write_text(
+            "2026-11-01 10:00:00 | 30.0.0.1:8000:u:p | Reason: Old timeout\n"
+            "30.0.0.2:8000:u:p # Legacy hash comment\n"
+            "2026-11-01 10:00:00 | 30.0.0.3:8000:u:p | Reason: First fail\n"
+            "2026-11-02 10:00:00 | 30.0.0.3:8000:u:p | Reason: Duplicate fail\n"
+            "2026-11-01 10:00:00 | 30.0.0.99:8000:u:p | Reason: Unchecked bad\n",
+            encoding="utf-8",
+        )
+
+        manager = ProxyManager(
+            good_proxies_file=self.good_file,
+            slow_proxies_file=self.slow_file,
+            bad_proxies_file=self.bad_file,
+        )
+
+        checked_subset = [
+            "10.0.0.1:8000:u:p",  # stays GOOD
+            "10.0.0.2:8000:u:p",  # GOOD -> SLOW
+            "10.0.0.3:8000:u:p",  # GOOD -> BAD
+            "20.0.0.1:8000:u:p",  # SLOW -> GOOD
+            "20.0.0.2:8000:u:p",  # SLOW -> BAD
+            "30.0.0.1:8000:u:p",  # BAD -> GOOD
+            "30.0.0.2:8000:u:p",  # BAD -> SLOW
+            "30.0.0.3:8000:u:p",  # stays BAD (updated reason, single line)
+        ]
+
+        async def mock_check(p_str, **kwargs):
+            mapping = {
+                "10.0.0.1:8000:u:p": ProxyCheckResult(p_str, "GOOD", 300.0),
+                "10.0.0.2:8000:u:p": ProxyCheckResult(p_str, "SLOW", 1800.0),
+                "10.0.0.3:8000:u:p": ProxyCheckResult(p_str, "BAD", 3000.0, error="TCP timeout"),
+                "20.0.0.1:8000:u:p": ProxyCheckResult(p_str, "GOOD", 400.0),
+                "20.0.0.2:8000:u:p": ProxyCheckResult(p_str, "BAD", 2900.0, error="HTTP 407"),
+                "30.0.0.1:8000:u:p": ProxyCheckResult(p_str, "GOOD", 500.0),
+                "30.0.0.2:8000:u:p": ProxyCheckResult(p_str, "SLOW", 1950.0),
+                "30.0.0.3:8000:u:p": ProxyCheckResult(p_str, "BAD", 3200.0, error="Still dead"),
+            }
+            return mapping[p_str]
+
+        with patch.object(manager, "check_single_proxy", side_effect=mock_check):
+            await manager.run_preflight_check(checked_subset, concurrency=4)
+
+        good_loaded = manager.load_proxies(self.good_file)
+        slow_loaded = manager.load_proxies(self.slow_file)
+        bad_entries = manager.load_bad_proxy_entries(self.bad_file)
+        bad_lines = [l for l in self.bad_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+        self.assertEqual(
+            good_loaded,
+            ["10.0.0.1:8000:u:p", "10.0.0.99:8000:u:p", "20.0.0.1:8000:u:p", "30.0.0.1:8000:u:p"],
+        )
+        self.assertEqual(
+            slow_loaded,
+            ["20.0.0.99:8000:u:p", "10.0.0.2:8000:u:p", "30.0.0.2:8000:u:p"],
+        )
+        self.assertEqual(
+            set(bad_entries.keys()),
+            {"30.0.0.99:8000:u:p", "30.0.0.3:8000:u:p", "10.0.0.3:8000:u:p", "20.0.0.2:8000:u:p"},
+        )
+        self.assertEqual(len(bad_lines), 4)
+        self.assertIn("Still dead", bad_entries["30.0.0.3:8000:u:p"])
+
+        stats = manager.get_stats()
+        self.assertEqual(stats["total_good"], 4)
+        self.assertEqual(stats["total_slow"], 3)
+        self.assertEqual(stats["total_bad"], 4)
+
+    async def test_preflight_all_good_become_bad_empties_good_file(self):
+        """If every proxy in good_proxies.txt fails Pre-flight, good_proxies.txt becomes empty."""
+        self.good_file.write_text("1.1.1.1:8000:u:p\n2.2.2.2:8000:u:p\n", encoding="utf-8")
+        manager = ProxyManager(
+            good_proxies_file=self.good_file,
+            slow_proxies_file=self.slow_file,
+            bad_proxies_file=self.bad_file,
+        )
+
+        async def mock_fail(p_str, **kwargs):
+            return ProxyCheckResult(p_str, "BAD", 3000.0, error="Connection refused")
+
+        with patch.object(manager, "check_single_proxy", side_effect=mock_fail):
+            await manager.run_preflight_check(["1.1.1.1:8000:u:p", "2.2.2.2:8000:u:p"])
+
+        self.assertEqual(manager.load_proxies(self.good_file), [])
+        self.assertEqual(manager.available_good_proxies, [])
+        self.assertEqual(len(manager.load_bad_proxy_entries(self.bad_file)), 2)
+
+    async def test_bad_proxies_no_duplicates_across_repeated_preflight_and_mark_bad(self):
+        """Repeated pre-flight failures and mark_proxy_bad upsert a single line per proxy."""
+        manager = ProxyManager(
+            good_proxies_file=self.good_file,
+            slow_proxies_file=self.slow_file,
+            bad_proxies_file=self.bad_file,
+        )
+
+        async def mock_fail_1(p_str, **kwargs):
+            return ProxyCheckResult(p_str, "BAD", 2800.0, error="First failure")
+
+        async def mock_fail_2(p_str, **kwargs):
+            return ProxyCheckResult(p_str, "BAD", 2900.0, error="Second failure")
+
+        with patch.object(manager, "check_single_proxy", side_effect=mock_fail_1):
+            await manager.run_preflight_check(["5.5.5.5:8000:u:p", "5.5.5.5:8000:u:p"])
+        with patch.object(manager, "check_single_proxy", side_effect=mock_fail_2):
+            await manager.run_preflight_check(["5.5.5.5:8000:u:p"])
+
+        manager.mark_proxy_bad("5.5.5.5:8000:u:p", reason="DataDome t=bv")
+
+        bad_lines = [l for l in self.bad_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(bad_lines), 1)
+        self.assertIn("DataDome t=bv", bad_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()
