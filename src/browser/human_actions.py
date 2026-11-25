@@ -21,6 +21,21 @@ async def human_sleep(delay_range_ms: Tuple[int, int]) -> None:
     await asyncio.sleep(delay_ms / 1000.0)
 
 
+TRUSTARC_ACCEPT_SELECTORS: List[str] = [
+    "button#truste-consent-button",
+    "#truste-consent-button",
+    "#truste-consent-buttons button:not(#truste-consent-required):not(#truste-show-consent)",
+    "#truste-consent-track button:not(#truste-consent-required):not(#truste-show-consent)",
+    "#consent_blackbar button:not(#truste-consent-required):not(#truste-show-consent)",
+    "button#truste-consent-required",
+    "#truste-consent-required",
+]
+
+TRUSTARC_IFRAME_SELECTORS: List[str] = [
+    "a.call",
+    "a.required",
+]
+
 ONETRUST_ACCEPT_SELECTORS: List[str] = [
     "button#onetrust-accept-btn-handler",
     "#onetrust-accept-btn-handler",
@@ -65,6 +80,10 @@ GENERIC_COOKIE_SELECTORS: List[str] = [
 ]
 
 _ASYNC_COOKIE_WAIT_UNION = (
+    "#truste-consent-button, "
+    "#truste-consent-required, "
+    "#truste-consent-track button, "
+    "#consent_blackbar button, "
     "#onetrust-accept-btn-handler, "
     "#accept-recommended-btn-handler, "
     "#onetrust-banner-sdk button, "
@@ -106,7 +125,14 @@ async def _try_click_cookie_selectors(
             except Exception:
                 await btn.evaluate("el => el.click()")
 
-            if "onetrust" in sel:
+            if "truste" in sel or "consent_blackbar" in sel:
+                try:
+                    await scope.locator("#truste-consent-track").first.wait_for(
+                        state="hidden", timeout=600
+                    )
+                except Exception:
+                    pass
+            elif "onetrust" in sel:
                 try:
                     await scope.locator("#onetrust-banner-sdk").first.wait_for(
                         state="hidden", timeout=600
@@ -121,23 +147,45 @@ async def _try_click_cookie_selectors(
 
 
 async def accept_cookies_if_present(page: Page, timeout_ms: int = 1500) -> bool:
-    """Detect and click cookie consent buttons (language-independent OneTrust + Etix fallback)."""
+    """Detect and click cookie consent buttons (language-independent TrustArc, OneTrust, and Etix fallback)."""
 
     async def _scan_all_scopes() -> bool:
         scopes = _get_cookie_scopes(page)
-        for selector_group in (ONETRUST_ACCEPT_SELECTORS, GENERIC_COOKIE_SELECTORS):
-            for scope in scopes:
-                matched = await _try_click_cookie_selectors(scope, selector_group)
+
+        # 1. TrustArc (primary CMP used on Etix)
+        for scope in scopes:
+            matched = await _try_click_cookie_selectors(scope, TRUSTARC_ACCEPT_SELECTORS)
+            if matched:
+                LOGGER.info(f"Accepted cookies via {matched}")
+                return True
+            scope_url = (getattr(scope, "url", "") or "").lower()
+            if scope is not page and "trustarc.com" in scope_url:
+                matched = await _try_click_cookie_selectors(scope, TRUSTARC_IFRAME_SELECTORS)
                 if matched:
-                    LOGGER.debug(f"Accepted cookies via {matched}")
+                    LOGGER.info(f"Accepted cookies via {matched}")
                     return True
+
+        # 2. OneTrust (secondary CMP)
+        for scope in scopes:
+            matched = await _try_click_cookie_selectors(scope, ONETRUST_ACCEPT_SELECTORS)
+            if matched:
+                LOGGER.info(f"Accepted cookies via {matched}")
+                return True
+
+        # 3. Generic cookie banners fallback
+        for scope in scopes:
+            matched = await _try_click_cookie_selectors(scope, GENERIC_COOKIE_SELECTORS)
+            if matched:
+                LOGGER.debug(f"Accepted cookies via {matched}")
+                return True
+
         return False
 
     # 1. Fast path: immediate scan if banner is already rendered
     if await _scan_all_scopes():
         return True
 
-    # 2. Async wait path: OneTrust SDK mounts #onetrust-banner-sdk asynchronously after domcontentloaded
+    # 2. Async wait path: TrustArc/OneTrust SDK mounts banner asynchronously after domcontentloaded
     if timeout_ms > 0:
         try:
             await page.locator(_ASYNC_COOKIE_WAIT_UNION).first.wait_for(
