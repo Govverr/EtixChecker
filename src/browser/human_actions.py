@@ -21,35 +21,134 @@ async def human_sleep(delay_range_ms: Tuple[int, int]) -> None:
     await asyncio.sleep(delay_ms / 1000.0)
 
 
-async def accept_cookies_if_present(page: Page, timeout_ms: int = 1500) -> None:
-    """Detect and click common cookie consent buttons, including Etix OK banner."""
-    selectors = [
-        "button#onetrust-accept-btn-handler",
-        "button:has-text('Accept All Cookies')",
-        "button:has-text('Accept Cookies')",
-        "button:has-text('I Accept')",
-        "button:has-text('Allow All')",
-        "button:has-text('Принять')",
-        "button:has-text('Согласен')",
-        # Etix Cookie Consent Overlay
-        "div[class*='cookie'] button:has-text('OK')",
-        "div[class*='cookie'] button.btn-primary",
-        "div[class*='cookie'] button",
-        "#cookie-consent button",
-        ".cookie-banner button",
-        "button:text-is('OK')",
-        "button:has-text('OK')",
-    ]
+ONETRUST_ACCEPT_SELECTORS: List[str] = [
+    "button#onetrust-accept-btn-handler",
+    "#onetrust-accept-btn-handler",
+    "button#accept-recommended-btn-handler",
+    "#onetrust-banner-sdk button[id*='accept']",
+    (
+        "#onetrust-button-group button"
+        ":not(#onetrust-pc-btn-handler)"
+        ":not(#onetrust-reject-all-handler)"
+        ":not([id*='reject'])"
+        ":not([id*='pc-btn'])"
+        ":not([class*='cookie-setting'])"
+        ":not([class*='setting'])"
+    ),
+    (
+        "#onetrust-banner-sdk .ot-sdk-row button"
+        ":not(#onetrust-pc-btn-handler)"
+        ":not(#onetrust-reject-all-handler)"
+        ":not(.ot-close-icon)"
+        ":not([id*='reject'])"
+        ":not([id*='pc-btn'])"
+        ":not([class*='close'])"
+    ),
+    "#onetrust-banner-sdk button.onetrust-close-btn-handler, #onetrust-banner-sdk .ot-close-icon",
+]
+
+GENERIC_COOKIE_SELECTORS: List[str] = [
+    "button:has-text('Accept All Cookies')",
+    "button:has-text('Accept Cookies')",
+    "button:has-text('I Accept')",
+    "button:has-text('Allow All')",
+    "button:has-text('Принять')",
+    "button:has-text('Согласен')",
+    # Etix Cookie Consent Overlay
+    "div[class*='cookie'] button:has-text('OK')",
+    "div[class*='cookie'] button.btn-primary",
+    "div[class*='cookie'] button",
+    "#cookie-consent button",
+    ".cookie-banner button",
+    "button:text-is('OK')",
+    "button:has-text('OK')",
+]
+
+_ASYNC_COOKIE_WAIT_UNION = (
+    "#onetrust-accept-btn-handler, "
+    "#accept-recommended-btn-handler, "
+    "#onetrust-banner-sdk button, "
+    "#cookie-consent button, "
+    ".cookie-banner button, "
+    "div[class*='cookie'] button"
+)
+
+
+def _get_cookie_scopes(page: Page) -> List[Page | Frame]:
+    """Return main page followed by non-captcha, non-datadome child frames."""
+    scopes: List[Page | Frame] = [page]
+    try:
+        main_frame = getattr(page, "main_frame", None)
+        for frame in getattr(page, "frames", []) or []:
+            if main_frame is not None and frame == main_frame:
+                continue
+            f_url = (getattr(frame, "url", "") or "").lower()
+            if "captcha" in f_url or "datadome" in f_url:
+                continue
+            scopes.append(frame)
+    except Exception:
+        pass
+    return scopes
+
+
+async def _try_click_cookie_selectors(
+    scope: Page | Frame,
+    selectors: List[str],
+) -> Optional[str]:
+    """Check cookie selectors in priority order and click the first visible one."""
     for sel in selectors:
         try:
-            btn = page.locator(sel).first
-            if await btn.is_visible(timeout=timeout_ms):
-                await btn.click(timeout=1000)
-                await asyncio.sleep(0.3)
-                LOGGER.debug(f"Accepted cookies via {sel}")
-                return
+            btn = scope.locator(sel).first
+            if not await btn.is_visible():
+                continue
+            try:
+                await btn.click(timeout=1500)
+            except Exception:
+                await btn.evaluate("el => el.click()")
+
+            if "onetrust" in sel:
+                try:
+                    await scope.locator("#onetrust-banner-sdk").first.wait_for(
+                        state="hidden", timeout=600
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(0.2)
+            return sel
         except Exception:
             continue
+    return None
+
+
+async def accept_cookies_if_present(page: Page, timeout_ms: int = 1500) -> bool:
+    """Detect and click cookie consent buttons (language-independent OneTrust + Etix fallback)."""
+
+    async def _scan_all_scopes() -> bool:
+        scopes = _get_cookie_scopes(page)
+        for selector_group in (ONETRUST_ACCEPT_SELECTORS, GENERIC_COOKIE_SELECTORS):
+            for scope in scopes:
+                matched = await _try_click_cookie_selectors(scope, selector_group)
+                if matched:
+                    LOGGER.debug(f"Accepted cookies via {matched}")
+                    return True
+        return False
+
+    # 1. Fast path: immediate scan if banner is already rendered
+    if await _scan_all_scopes():
+        return True
+
+    # 2. Async wait path: OneTrust SDK mounts #onetrust-banner-sdk asynchronously after domcontentloaded
+    if timeout_ms > 0:
+        try:
+            await page.locator(_ASYNC_COOKIE_WAIT_UNION).first.wait_for(
+                state="visible", timeout=timeout_ms
+            )
+        except Exception:
+            pass
+        if await _scan_all_scopes():
+            return True
+
+    return False
 
 
 async def close_blocking_popups(page: Page, timeout_ms: int = 1500) -> None:
