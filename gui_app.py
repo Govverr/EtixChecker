@@ -620,6 +620,22 @@ class EtixGuiApp(ctk.CTk):
         self._update_blocked_badge()
         self._refresh_proxy_tab_data()
         self._poll_queue()
+        self.after(450, self._show_whats_new_if_needed)
+
+    def _show_whats_new_if_needed(self) -> None:
+        """Show a one-time 'What's New' dialog on first launch after an update."""
+        try:
+            notes = self.update_service.get_unseen_release_notes()
+            if not notes:
+                return
+            self.update_service.mark_release_notes_seen(notes)
+            self._log(f"📋 Что нового в текущей версии:\n{notes}")
+            messagebox.showinfo(
+                "Что нового в обновлении",
+                f"🎉 Программа обновлена!\n\nЧто нового:\n{notes}",
+            )
+        except Exception as exc:
+            LOGGER.debug(f"Failed to show what's new dialog: {exc}")
 
     def _build_ui(self) -> None:
         # 1. Top Header Card (Inspired by 3D Card Design)
@@ -2803,10 +2819,9 @@ class EtixGuiApp(ctk.CTk):
                         if summary_text:
                             self._log(f"📋 Что нового в обновлении:\n{summary_text}")
 
-                        changelog_block = f"Что изменилось (простыми словами):\n{summary_text}\n\n" if summary_text else ""
+                        changelog_block = f"Что нового:\n{summary_text}\n\n" if summary_text else ""
                         update_prompt = (
                             f"🎉 Доступна новая версия программы!\n\n"
-                            f"Версия: {version_info.short_sha} (от {version_info.date})\n\n"
                             f"{changelog_block}"
                             f"⚠️ Пользовательские настройки (.env, shows.csv, прокси) будут сохранены.\n\n"
                             f"Обновить программу прямо сейчас в 1 клик?"

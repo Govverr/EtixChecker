@@ -353,6 +353,48 @@ class TestGuiProxyFeatures(unittest.TestCase):
         # 3. humanize_changelog alias
         self.assertEqual(humanize_changelog("• Тест"), "• Тест")
 
+    def test_whats_new_one_time_popup_logic(self):
+        """Verify one-time 'What's New' startup dialog shows once per RELEASE_NOTES.txt change."""
+        from src.utils.updater import UpdateService
+
+        test_dir = self.temp_path / "test_whats_new"
+        test_dir.mkdir(parents=True, exist_ok=True)
+        notes_file = test_dir / "RELEASE_NOTES.txt"
+        notes_file.write_text("• Первое улучшение\n• Второе улучшение", encoding="utf-8")
+
+        svc = UpdateService(root_dir=test_dir)
+        self.assertTrue(svc._is_path_protected("data/slow_proxies.txt"))
+        self.assertIsNotNone(svc.get_unseen_release_notes())
+
+        app = EtixGuiApp.__new__(EtixGuiApp)
+        app.update_service = svc
+        app._log = MagicMock()
+
+        with patch("gui_app.messagebox.showinfo") as mock_info:
+            # 1. First launch -> shows popup once and records seen marker
+            app._show_whats_new_if_needed()
+            mock_info.assert_called_once()
+            args, _ = mock_info.call_args
+            self.assertEqual(args[0], "Что нового в обновлении")
+            self.assertIn("Первое улучшение", args[1])
+            self.assertTrue(svc.seen_notes_file.exists())
+
+            # 2. Second launch with same notes -> no popup
+            self.assertIsNone(svc.get_unseen_release_notes())
+            app._show_whats_new_if_needed()
+            mock_info.assert_called_once()
+
+            # 3. Updated RELEASE_NOTES.txt -> shows popup once again
+            notes_file.write_text("• Новое обновление 2", encoding="utf-8")
+            self.assertIsNotNone(svc.get_unseen_release_notes())
+            app._show_whats_new_if_needed()
+            self.assertEqual(mock_info.call_count, 2)
+            self.assertIn("Новое обновление 2", mock_info.call_args[0][1])
+
+            # 4. Fourth launch with unchanged new notes -> still 2 calls
+            app._show_whats_new_if_needed()
+            self.assertEqual(mock_info.call_count, 2)
+
     def test_proxy_swap_toggle_switch_logic(self):
         """Verify proxy swap toggle switch updates state labels, global config, and calls save_delays_to_dotenv."""
         import os

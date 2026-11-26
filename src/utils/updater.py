@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -29,6 +30,7 @@ PROTECTED_PATHS: Set[str] = {
     ".env",
     "data/shows.csv",
     "data/good_proxies.txt",
+    "data/slow_proxies.txt",
     "data/bad_proxies.txt",
     "data/blocked_profiles.txt",
     "data/adspower_backup",
@@ -94,6 +96,7 @@ class UpdateService:
         self.backup_dir = self.root_dir / ".backup_prev_version"
         self.backup_version_file = self.backup_dir / ".version_backup"
         self.release_notes_file = self.root_dir / RELEASE_NOTES_FILE
+        self.seen_notes_file = self.root_dir / "runs" / ".last_seen_release_notes"
 
     def get_local_release_notes(self) -> str:
         """Read local RELEASE_NOTES.txt if it exists."""
@@ -103,6 +106,32 @@ class UpdateService:
             except Exception as exc:
                 LOGGER.debug(f"Failed to read local RELEASE_NOTES.txt: {exc}")
         return ""
+
+    def get_unseen_release_notes(self) -> Optional[str]:
+        """Return formatted local RELEASE_NOTES.txt if it has not been shown yet."""
+        notes = self.get_local_release_notes()
+        if not notes:
+            return None
+        digest = hashlib.sha256(notes.encode("utf-8")).hexdigest()
+        if self.seen_notes_file.exists():
+            try:
+                if self.seen_notes_file.read_text(encoding="utf-8").strip() == digest:
+                    return None
+            except Exception:
+                pass
+        return notes
+
+    def mark_release_notes_seen(self, notes: Optional[str] = None) -> None:
+        """Persist digest of displayed release notes so the popup shows only once per release."""
+        text = clean_release_notes(notes) if notes is not None else self.get_local_release_notes()
+        if not text:
+            return
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        try:
+            self.seen_notes_file.parent.mkdir(parents=True, exist_ok=True)
+            self.seen_notes_file.write_text(digest, encoding="utf-8")
+        except Exception as exc:
+            LOGGER.debug(f"Failed to record seen release notes marker: {exc}")
 
     def get_local_version(self) -> Optional[VersionInfo]:
         """Get local commit version from Git or .version metadata file."""
@@ -170,22 +199,39 @@ class UpdateService:
                 author = commit_dict.get("author", {}).get("name", "Unknown")
                 date = commit_dict.get("author", {}).get("date", "")
 
-                # 1. Fetch user-approved release notes from GitHub
+                # 1. Fetch user-approved release notes ONLY from RELEASE_NOTES.txt
                 summary = ""
+                raw_headers = {
+                    "Accept": "text/plain; charset=utf-8",
+                    "User-Agent": "EtixChecker-Updater/2026",
+                }
                 try:
-                    notes_resp = await client.get(GITHUB_RELEASE_NOTES_URL, headers=headers)
+                    notes_resp = await client.get(GITHUB_RELEASE_NOTES_URL, headers=raw_headers)
                     if notes_resp.status_code == 200 and notes_resp.text.strip():
                         summary = clean_release_notes(notes_resp.text)
                 except Exception as n_err:
                     LOGGER.debug(f"Could not fetch remote {RELEASE_NOTES_FILE}: {n_err}")
 
-                # 2. Fallback: if remote file is unreachable, use commit message body or local release notes
+                # 2. Fallback via GitHub Contents API (in case raw.githubusercontent.com is blocked)
                 if not summary:
-                    body_lines = [l.strip() for l in full_message.splitlines()[1:] if l.strip()]
-                    if body_lines:
-                        summary = clean_release_notes("\n".join(body_lines))
-                    else:
-                        summary = self.get_local_release_notes()
+                    contents_url = (
+                        f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
+                        f"/contents/{RELEASE_NOTES_FILE}?ref=main"
+                    )
+                    contents_headers = {
+                        "Accept": "application/vnd.github.v3.raw",
+                        "User-Agent": "EtixChecker-Updater/2026",
+                    }
+                    try:
+                        c_resp = await client.get(contents_url, headers=contents_headers)
+                        if c_resp.status_code == 200 and c_resp.text.strip():
+                            summary = clean_release_notes(c_resp.text)
+                    except Exception as c_err:
+                        LOGGER.debug(f"Could not fetch {RELEASE_NOTES_FILE} via Contents API: {c_err}")
+
+                # 3. Final fallback: local RELEASE_NOTES.txt
+                if not summary:
+                    summary = self.get_local_release_notes()
 
                 remote_info = VersionInfo(
                     sha=sha,
