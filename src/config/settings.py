@@ -152,6 +152,45 @@ class AppConfig:
     strict_all_carts: bool = _env_bool("ETIX_STRICT_ALL_CARTS", True)
     auto_swap_profile_proxy: bool = _env_bool("AUTO_SWAP_PROFILE_PROXY", True)
 
+    # MarsProxies & Variant B Profile Recreation Settings (credentials strictly in .env)
+    mars_api_token: str = field(default_factory=lambda: os.getenv("MARS_API_TOKEN", "").strip())
+    mars_proxy_enabled: bool = field(
+        default_factory=lambda: _env_bool(
+            "MARS_PROXY_ENABLED",
+            bool(os.getenv("MARS_PROXY_USER", "").strip() and os.getenv("MARS_PROXY_PASS", "").strip()),
+        )
+    )
+    mars_proxy_type: str = field(
+        default_factory=lambda: os.getenv("MARS_PROXY_TYPE", "residential").strip().lower()
+    )
+    mars_proxy_protocol: str = field(
+        default_factory=lambda: os.getenv("MARS_PROXY_PROTOCOL", "http").strip().lower()
+    )
+    mars_proxy_host: str = field(
+        default_factory=lambda: os.getenv("MARS_PROXY_HOST", "ultra.marsproxies.com").strip()
+    )
+    mars_proxy_port: str = field(
+        default_factory=lambda: os.getenv("MARS_PROXY_PORT", "44443").strip()
+    )
+    mars_proxy_user: str = field(default_factory=lambda: os.getenv("MARS_PROXY_USER", "").strip())
+    mars_proxy_pass: str = field(default_factory=lambda: os.getenv("MARS_PROXY_PASS", "").strip())
+    mars_params_target: str = field(
+        default_factory=lambda: os.getenv("MARS_PARAMS_TARGET", "password").strip().lower()
+    )
+    mars_session_lifetime: str = field(
+        default_factory=lambda: os.getenv("MARS_SESSION_LIFETIME", "7d").strip()
+    )
+    mars_countries: str = field(
+        default_factory=lambda: os.getenv(
+            "MARS_COUNTRIES",
+            "de,nl,fr,pl,es,it,se,fi,at,be,cz,dk,ie,pt,ro,hu,gr,sk,bg,hr,lt,lv,ee,si",
+        ).strip()
+    )
+    max_proxy_swaps: int = field(default_factory=lambda: max(1, _env_int("MAX_PROXY_SWAPS", 2)))
+    recreate_profile_on_swap: bool = field(
+        default_factory=lambda: _env_bool("RECREATE_PROFILE_ON_SWAP", True)
+    )
+
     # File paths
     data_dir: Path = Path("data")
     shows_csv: Path = Path("data/shows.csv")

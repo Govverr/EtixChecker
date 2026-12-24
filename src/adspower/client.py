@@ -187,6 +187,82 @@ class AdsPowerClient:
         LOGGER.warning(f"Failed to update proxy for profile {user_id}: {res.get('msg')}")
         return False
 
+    async def delete_profiles(self, user_ids: List[str]) -> bool:
+        """
+        Delete existing AdsPower profiles via POST /api/v1/user/delete.
+        """
+        clean_ids = [str(uid).strip() for uid in user_ids if str(uid).strip()]
+        if not clean_ids:
+            return False
+        res = await self._request("POST", "/api/v1/user/delete", json_data={"user_ids": clean_ids})
+        if res.get("code") == 0:
+            LOGGER.info(f"Successfully deleted AdsPower profile(s): {clean_ids}")
+            return True
+        LOGGER.warning(f"Failed to delete AdsPower profile(s) {clean_ids}: {res.get('msg')}")
+        return False
+
+    async def create_profile(
+        self,
+        name: str,
+        group_id: str,
+        proxy_config: Dict[str, Any],
+        fingerprint_config: Optional[Dict[str, Any]] = None,
+        domain_name: str = "",
+        open_urls: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Create a brand-new AdsPower profile via POST /api/v1/user/create.
+        Uses AdsPower's native fingerprint generator (equivalent to UI 'New Fingerprint').
+        """
+        fp_cfg = fingerprint_config or {
+            "automatic_timezone": "1",
+            "language_switch": "1",
+            "webrtc": "disabled",
+        }
+        body: Dict[str, Any] = {
+            "name": name,
+            "group_id": str(group_id) if group_id else "0",
+            "domain_name": domain_name,
+            "open_urls": open_urls or [],
+            "user_proxy_config": proxy_config,
+            "fingerprint_config": fp_cfg,
+        }
+        res = await self._request("POST", "/api/v1/user/create", json_data=body)
+        if res.get("code") == 0:
+            data = res.get("data") or {}
+            new_id = data.get("id")
+            if new_id:
+                LOGGER.info(
+                    f"Successfully created AdsPower profile '{name}' (ID: {new_id}, group_id: {group_id})"
+                )
+                return {
+                    "user_id": str(new_id),
+                    "serial_number": str(data.get("serial_number", "")),
+                    "name": name,
+                }
+        LOGGER.warning(f"Failed to create AdsPower profile '{name}': {res.get('msg')}")
+        return None
+
+    async def delete_profile_cache(
+        self,
+        user_id: str,
+        cache_types: Optional[List[str]] = None,
+    ) -> bool:
+        """
+        Clear cache data strictly for a single stopped AdsPower profile via
+        POST /api/v2/browser-profile/delete-cache.
+        """
+        body = {
+            "profile_id": [str(user_id)],
+            "type": cache_types or ["cookie", "local_storage", "history", "image_file"],
+        }
+        res = await self._request("POST", "/api/v2/browser-profile/delete-cache", json_data=body)
+        if res.get("code") == 0:
+            LOGGER.info(f"Successfully cleared cache for profile {user_id} in AdsPower")
+            return True
+        LOGGER.warning(f"Failed to clear cache for profile {user_id}: {res.get('msg')}")
+        return False
+
     @staticmethod
     def parse_proxy_string(proxy_str: str) -> Optional[Dict[str, Any]]:
         """
