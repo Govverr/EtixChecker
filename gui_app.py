@@ -51,6 +51,7 @@ import pandas as pd
 from tkinter import filedialog, messagebox
 
 from src.adspower.backup_service import ProfileBackupService
+from src.storage.mars_proxies import MarsProxiesClient
 from src.storage.proxy_manager import ProxyManager, ProxyCheckResult
 from src.adspower.client import AdsPowerClient
 from src.adspower.profile_manager import AdsPowerProfileManager
@@ -2515,6 +2516,66 @@ class EtixGuiApp(ctk.CTk):
 
         self._update_proxy_swap_ui(initial_swap_state)
 
+        # 2b. Compact MarsProxies Control & Status Bar (EU • HTTP • 7d • Variant B)
+        self.frame_mars_bar = ctk.CTkFrame(
+            self.tab_proxies,
+            fg_color=COLOR_CARD_INNER,
+            border_color="#334155",
+            border_width=1,
+            corner_radius=8,
+        )
+        self.frame_mars_bar.pack(fill="x", padx=6, pady=(0, 8))
+
+        self.lbl_mars_status = ctk.CTkLabel(
+            self.frame_mars_bar,
+            text=self._format_mars_status_text(),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color="#34d399" if MarsProxiesClient.from_config(CONFIG).is_configured() else "#94a3b8",
+        )
+        self.lbl_mars_status.pack(side="left", padx=(12, 10), pady=6)
+
+        self.btn_mars_balance = ctk.CTkButton(
+            self.frame_mars_bar,
+            text="📡 Баланс Mars",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color="#1e293b",
+            hover_color="#334155",
+            border_color="#475569",
+            border_width=1,
+            height=28,
+            width=120,
+            corner_radius=6,
+            command=self._on_check_mars_balance_clicked,
+        )
+        self.btn_mars_balance.pack(side="right", padx=(6, 10), pady=6)
+
+        _type_map_rev = {"residential": "Residential", "isp": "ISP", "mobile": "Mobile"}
+        current_mars_type = _type_map_rev.get(
+            str(getattr(CONFIG, "mars_proxy_type", "residential")).lower(), "Residential"
+        )
+        self.combo_mars_type = ctk.CTkOptionMenu(
+            self.frame_mars_bar,
+            values=["Residential", "ISP", "Mobile"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color="#0f172a",
+            button_color="#334155",
+            button_hover_color="#475569",
+            dropdown_fg_color="#0f172a",
+            height=28,
+            width=125,
+            command=self._on_mars_type_changed,
+        )
+        self.combo_mars_type.set(current_mars_type)
+        self.combo_mars_type.pack(side="right", padx=(4, 4), pady=6)
+
+        self.lbl_mars_type = ctk.CTkLabel(
+            self.frame_mars_bar,
+            text="Тип прокси:",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color="#94a3b8",
+        )
+        self.lbl_mars_type.pack(side="right", padx=(6, 2), pady=6)
+
         # 3. Pre-flight Progress Panel (hidden by default)
         self.frame_preflight_progress = ctk.CTkFrame(
             self.tab_proxies,
@@ -2642,9 +2703,77 @@ class EtixGuiApp(ctk.CTk):
 
         # 3. Inform user in log
         if is_on:
-            self._log("⚡ Автозамена прокси в Ads: ВКЛ (при бане DataDome чекер заменит прокси в профиле из good_proxies.txt).")
+            self._log("⚡ Автозамена прокси в Ads: ВКЛ (при бане DataDome — Вариант B: новый профиль с новым отпечатком и прокси).")
         else:
             self._log("🔄 Автозамена прокси в Ads: ВЫКЛ (при бане DataDome чекер закроет проблемный профиль и возьмёт резервный из папки).")
+
+    def _format_mars_status_text(self) -> str:
+        """Build human-readable MarsProxies configuration badge without exposing credentials."""
+        mars = MarsProxiesClient.from_config(CONFIG)
+        max_swaps = max(1, int(getattr(CONFIG, "max_proxy_swaps", 2)))
+        if mars.is_configured():
+            return (
+                f"🛰️ MarsProxies: ВКЛ • {mars.proxy_type.upper()} • EU • "
+                f"{mars.protocol.upper()} • {mars.session_lifetime} • Лимит замен: {max_swaps}"
+            )
+        return f"🛰️ MarsProxies: не настроен в .env (лимит замен: {max_swaps})"
+
+    def _on_mars_type_changed(self, selected: str) -> None:
+        """Persist selected MarsProxies proxy type (residential/isp/mobile) to .env."""
+        ptype = selected.strip().lower()
+        if ptype not in ("residential", "isp", "mobile"):
+            ptype = "residential"
+        global CONFIG
+        CONFIG = dataclasses.replace(CONFIG, mars_proxy_type=ptype)
+        os.environ["MARS_PROXY_TYPE"] = ptype
+        try:
+            save_delays_to_dotenv({"MARS_PROXY_TYPE": ptype})
+        except Exception as exc:
+            LOGGER.warning(f"Failed to persist MARS_PROXY_TYPE to .env: {exc}")
+        if hasattr(self, "lbl_mars_status"):
+            mars = MarsProxiesClient.from_config(CONFIG)
+            self.lbl_mars_status.configure(
+                text=self._format_mars_status_text(),
+                text_color="#34d399" if mars.is_configured() else "#94a3b8",
+            )
+        self._log(f"🛰️ MarsProxies: выбран тип прокси {selected} (сохранено в .env).")
+
+    def _on_check_mars_balance_clicked(self) -> None:
+        """Query MarsProxies Residential API balance in a background thread."""
+        cfg = reload_config()
+        mars = MarsProxiesClient.from_config(cfg)
+        if not mars.api_token:
+            messagebox.showwarning(
+                "MarsProxies",
+                "Не задан MARS_API_TOKEN в файле .env.\nУкажите токен из Settings → API кабинета MarsProxies.",
+            )
+            return
+
+        if hasattr(self, "btn_mars_balance"):
+            self.btn_mars_balance.configure(state="disabled", text="⏳ Запрос...")
+
+        def _bg():
+            info = None
+            try:
+                info = asyncio.run(mars.get_residential_account_info())
+            except Exception as exc:
+                LOGGER.warning(f"MarsProxies balance check error: {exc}")
+
+            def _ui():
+                if hasattr(self, "btn_mars_balance"):
+                    self.btn_mars_balance.configure(state="normal", text="📡 Баланс Mars")
+                if not info:
+                    messagebox.showwarning(
+                        "MarsProxies",
+                        "Не удалось получить данные аккаунта MarsProxies.\nПроверьте MARS_API_TOKEN и подключение к сети.",
+                    )
+                    return
+                summary_lines = [f"{k}: {v}" for k, v in list(info.items())[:10]]
+                messagebox.showinfo("MarsProxies — Баланс", "\n".join(summary_lines))
+
+            self.after(0, _ui)
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _refresh_proxy_tab_data(self) -> None:
         """Refresh proxy tab stats and previews from disk."""

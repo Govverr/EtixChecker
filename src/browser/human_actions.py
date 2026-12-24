@@ -515,11 +515,11 @@ async def _human_mouse_approach(page: Page, target_x: float, target_y: float) ->
         if abs(start_px - target_x) < 100:
             start_px = target_x - random.uniform(140.0, 260.0)
 
-        steps = random.randint(12, 16)
+        steps = random.randint(9, 12)
         approach_pts = _generate_bezier_points(start_px, start_py, target_x, target_y, steps=steps)
         for ax, ay in approach_pts:
             await page.mouse.move(ax, ay)
-            await asyncio.sleep(random.uniform(0.012, 0.022))
+            await asyncio.sleep(random.uniform(0.010, 0.016))
     except Exception as exc:
         LOGGER.debug(f"Mouse approach notice: {exc}")
 
@@ -1003,17 +1003,17 @@ async def solve_datadome_slider(
             except Exception:
                 pass
 
-            # Phase 1: Natural approach from realistic screen position
+            # Phase 1: Natural approach from realistic screen position (~160-240ms)
             await _human_mouse_approach(page, start_x, start_y)
 
-            # Phase 2: Natural visual pause over handle before pressing down
-            await asyncio.sleep(random.uniform(0.12, 0.22))
+            # Phase 2: Short visual pause over handle before pressing down
+            await asyncio.sleep(random.uniform(0.06, 0.12))
             await page.mouse.down()
             # Phase 3: Grip hold before motion starts
-            await asyncio.sleep(random.uniform(0.06, 0.12))
+            await asyncio.sleep(random.uniform(0.04, 0.08))
 
-            # Phase 4: Human-speed drag trajectory (38-48 steps, ~750-950ms total)
-            steps = random.randint(38, 48) if attempt == 1 else random.randint(32, 40)
+            # Phase 4: Fast, telemetry-safe left-to-right drag (~450-600ms total)
+            steps = random.randint(24, 32) if attempt == 1 else random.randint(20, 26)
             points = _generate_bezier_points(start_x, start_y, end_x, end_y, steps=steps)
             pause_milestone = random.randint(int(steps * 0.45), int(steps * 0.65))
 
@@ -1021,27 +1021,26 @@ async def solve_datadome_slider(
                 await page.mouse.move(px, py)
                 if idx == pause_milestone and attempt == 1:
                     # Realistic mid-drag micro-hesitation (eye tracking)
-                    await asyncio.sleep(random.uniform(0.025, 0.045))
+                    await asyncio.sleep(random.uniform(0.018, 0.032))
                 else:
                     phase_ratio = idx / steps
                     if phase_ratio < 0.20 or phase_ratio > 0.80:
-                        await asyncio.sleep(random.uniform(0.018, 0.026))
+                        await asyncio.sleep(random.uniform(0.014, 0.020))
                     else:
-                        await asyncio.sleep(random.uniform(0.012, 0.018))
+                        await asyncio.sleep(random.uniform(0.009, 0.014))
 
             # Phase 5: Natural overshoot & elastic settle
-            # Real hands push slightly past the target, then bounce back
             overshoot_x = end_x + random.uniform(2.0, 4.0)
             await page.mouse.move(overshoot_x, end_y)
-            await asyncio.sleep(random.uniform(0.05, 0.09))
+            await asyncio.sleep(random.uniform(0.035, 0.065))
 
             # Bounce back to target
             settle_x = end_x + random.uniform(0.4, 1.2)
             await page.mouse.move(settle_x, end_y)
-            await asyncio.sleep(random.uniform(0.04, 0.08))
+            await asyncio.sleep(random.uniform(0.03, 0.055))
 
             # Phase 6: Final lock-in hold before release
-            await asyncio.sleep(random.uniform(0.14, 0.22))
+            await asyncio.sleep(random.uniform(0.08, 0.14))
             await page.mouse.up()
             LOGGER.info(f"[Attempt {attempt}/2] Completed slider drag motion. Checking validation...")
 

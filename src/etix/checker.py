@@ -30,6 +30,7 @@ from src.domain.models import CheckResult, Show
 from src.etix.cart_handler import EtixCartHandler
 from src.etix.detector import EtixDetector
 from src.storage.checkpoint import RunContext
+from src.storage.mars_proxies import MarsProxiesClient
 from src.storage.proxy_manager import ProxyManager
 from src.storage.proxy_sync import ProxySyncService
 from src.storage.reporter import Reporter
@@ -63,6 +64,7 @@ class EtixCheckEngine:
         profile_manager: Optional[AdsPowerProfileManager] = None,
         reporter: Optional[Reporter] = None,
         proxy_manager: Optional[ProxyManager] = None,
+        mars_client: Optional[MarsProxiesClient] = None,
     ) -> None:
         self.config = config
         self.client = client or AdsPowerClient(base_url=config.adspower_api_url)
@@ -75,6 +77,7 @@ class EtixCheckEngine:
             good_proxies_file=config.good_proxies_file,
             bad_proxies_file=config.bad_proxies_file,
         )
+        self.mars_client = mars_client or MarsProxiesClient.from_config(config)
         self.detector = EtixDetector(config)
         self.cart_handler = EtixCartHandler(config, self.detector)
         self.reporter = reporter or Reporter()
@@ -211,6 +214,7 @@ class EtixCheckEngine:
             profile_manager=self.profile_manager,
             detector=self.detector,
             proxy_manager=self.proxy_manager,
+            mars_client=self.mars_client,
         )
         workers = await self.cdp_pool.initialize(count_needed=profiles_count_to_start)
         if not workers:
@@ -258,6 +262,15 @@ class EtixCheckEngine:
             LOGGER.info(f"Starting check for {len(pending_shows)} pending shows...")
 
             for show in pending_shows:
+                # Lazily replenish worker pool only if this show needs more active workers
+                limit = show.max_per_order if show.max_per_order and show.max_per_order > 0 else 1
+                needed_for_show = max(1, math.ceil(show.target_total / limit))
+                if self.cdp_pool and len(self.cdp_pool.workers) < needed_for_show:
+                    if hasattr(self.cdp_pool, "ensure_pool_size"):
+                        await self.cdp_pool.ensure_pool_size(needed_for_show)
+                if self.cdp_pool and not self.cdp_pool.workers:
+                    LOGGER.error(f"No healthy workers left to check '{show.name}'. Stopping remaining shows.")
+                    break
                 ctx.mark_inflight(show.show_id)
                 res = await self._check_single_show(show, self.cdp_pool.workers)
                 results.append(res)
@@ -620,19 +633,15 @@ class EtixCheckEngine:
                     if is_captcha_blocked:
                         LOGGER.warning(
                             f"[{w_tag}] Add to Cart blocked/unsolved: {msg}. "
-                            f"Hot-swapping worker to close failing browser and prevent hanging window..."
+                            f"Closing failing browser without opening idle replacement..."
                         )
                         if self.cdp_pool:
                             try:
-                                new_w = await self.cdp_pool.replace_worker_with_reserve(
+                                await self.cdp_pool.stop_and_remove_worker(
                                     worker, reason=f"Add to Cart blocked: {msg}"
                                 )
-                                if not new_w:
-                                    await self.cdp_pool.stop_and_remove_worker(
-                                        worker, reason=f"Add to Cart blocked: {msg}"
-                                    )
-                            except Exception as swap_err:
-                                LOGGER.error(f"[{w_tag}] Error during hot-swap on cart failure: {swap_err}")
+                            except Exception as close_err:
+                                LOGGER.error(f"[{w_tag}] Error closing worker on cart failure: {close_err}")
                         else:
                             self.profile_manager.record_blocked_profile(worker.profile, f"Add to Cart blocked: {msg}")
             elif isinstance(res, Exception):
@@ -781,16 +790,17 @@ class EtixCheckEngine:
         worker: BrowserWorker,
         show: Show,
         initial_delay_s: float = 0.0,
-        max_profile_swaps: int = 3,
+        max_profile_swaps: Optional[int] = None,
     ) -> Optional[BrowserWorker]:
         """
-        Guarantees that a worker successfully opens the target show URL,
+        Guarantees that a worker directly opens the target show URL (no etix.com pre-warming),
         passes bot challenges, dismisses popups, and confirms the page is ready for carting.
-        If blocked by DataDome, attempts exactly 1 reload with fresh cookies.
-        If still blocked, closes the profile, records it in data/blocked_profiles.txt,
-        and hot-swaps up to max_profile_swaps (3) times with reserve profiles.
-        If all swaps fail, closes the failing browser cleanly and returns None.
+        Logs explicit PASS/FAIL account verdict on the show page.
+        If blocked by DataDome, attempts resuscitation (deep_storage_wipe + 1 reload) only in
+        the resuscitation branch, never after recreating a fresh profile.
         """
+        if max_profile_swaps is None:
+            max_profile_swaps = max(1, int(getattr(self.config, "max_proxy_swaps", 2)))
         if initial_delay_s > 0:
             await asyncio.sleep(initial_delay_s)
 
@@ -845,11 +855,10 @@ class EtixCheckEngine:
                     or not on_target
                 )
 
+                nav_error: Optional[Exception] = None
                 if needs_nav:
-                    # Pre-warm cold profiles on base domain (etix.com) if datadome cookie is missing
-                    await self._pre_warm_worker_session(current_worker)
                     LOGGER.info(
-                        f"[Worker #{current_worker.worker_index}] Navigating profile '{current_worker.profile.name}' to {show.url}..."
+                        f"[Worker #{current_worker.worker_index}] Navigating profile '{current_worker.profile.name}' directly to {show.url}..."
                     )
                     try:
                         await current_worker.page.goto(
@@ -858,9 +867,46 @@ class EtixCheckEngine:
                             timeout=self.config.nav_timeout,
                         )
                     except Exception as nav_exc:
+                        nav_error = nav_exc
                         LOGGER.warning(
                             f"[Worker #{current_worker.worker_index}] Navigation error on {current_worker.profile.name}: {nav_exc}"
                         )
+
+                # 2b. Fail fast if navigation threw an error and browser is still stuck off-target (e.g. start.adspower.net)
+                if nav_error is not None:
+                    post_nav_url = (current_worker.page.url or "").strip().lower()
+                    stuck_off_target = (
+                        not post_nav_url
+                        or post_nav_url == "about:blank"
+                        or "start.adspower.net" in post_nav_url
+                        or "chrome-error://" in post_nav_url
+                        or self.detector.is_bad_proxy_error(nav_error)
+                    )
+                    if stuck_off_target:
+                        LOGGER.warning(
+                            f"[Worker #{current_worker.worker_index}] ❌ Account FAILED on show URL ({show.url}) — "
+                            f"profile '{current_worker.profile.name}': navigation error ({nav_error})"
+                        )
+                        if current_worker.profile.proxy_key:
+                            self.profile_manager.record_bad_proxy(
+                                current_worker.profile.proxy_key, f"Nav error: {nav_error}"
+                            )
+                        self.profile_manager.record_blocked_profile(
+                            current_worker.profile, f"Navigation failed: {nav_error}"
+                        )
+                        if swaps_done < max_profile_swaps and self.cdp_pool:
+                            new_w = await self.cdp_pool.replace_worker_with_reserve(
+                                current_worker, reason=f"Navigation error: {nav_error}"
+                            )
+                            if new_w:
+                                current_worker = new_w
+                                swaps_done += 1
+                                continue
+                        if self.cdp_pool:
+                            await self.cdp_pool.stop_and_remove_worker(
+                                current_worker, reason=f"Navigation failed and swaps exhausted: {nav_error}"
+                            )
+                        return None
 
                 # 3. FAST-PATH Pre-check: Bad Proxy (Chrome network error)
                 if await self.detector.is_bad_proxy_page(current_worker.page):
@@ -899,8 +945,9 @@ class EtixCheckEngine:
                 v_verdict, v_rt = await self.detector.get_datadome_verdict(current_worker.page)
                 if v_verdict == "bv" or await self.detector.is_blocked_page(current_worker.page):
                     LOGGER.warning(
-                        f"[Worker #{current_worker.worker_index}] Profile '{current_worker.profile.name}' (ID: {current_worker.profile.user_id}) "
-                        f"is HARD-BLOCKED by DataDome (verdict='{v_verdict or 'bv'}'). Fast-swapping immediately without reload..."
+                        f"[Worker #{current_worker.worker_index}] ❌ Account FAILED on show URL ({show.url}) — "
+                        f"profile '{current_worker.profile.name}' (ID: {current_worker.profile.user_id}) "
+                        f"is HARD-BLOCKED by DataDome (verdict='{v_verdict or 'bv'}'). Fast-swapping immediately..."
                     )
                     if self.cdp_pool:
                         self.cdp_pool.record_hard_verdict_bv()
@@ -909,7 +956,8 @@ class EtixCheckEngine:
                         reason=f"DataDome Hard Block (verdict={v_verdict or 'bv'})"
                     )
                     await self.reporter.save_screenshot(current_worker.page, show.name, prefix="hard_block_bv")
-                    await deep_storage_wipe(current_worker.page)
+                    if not getattr(self.config, "recreate_profile_on_swap", True):
+                        await deep_storage_wipe(current_worker.page)
                     self.profile_manager.record_blocked_profile(
                         current_worker.profile, f"DataDome: Hard Block (verdict={v_verdict or 'bv'})"
                     )
@@ -1236,7 +1284,8 @@ class EtixCheckEngine:
                     or await self.detector.is_event_ended_page(current_worker.page)
                 ):
                     LOGGER.info(
-                        f"[Worker #{current_worker.worker_index}] Event is Sold Out or Ended on {show.url}."
+                        f"[Worker #{current_worker.worker_index}] ✅ Account PASSED on show URL ({show.url}) — "
+                        f"profile '{current_worker.profile.name}' (Sold Out / Ended)."
                     )
                     if self.cdp_pool:
                         self.cdp_pool.reset_circuit_breaker()
@@ -1307,7 +1356,8 @@ class EtixCheckEngine:
 
                 if controls or add_btn or has_ticket_content:
                     LOGGER.info(
-                        f"[Worker #{current_worker.worker_index}] Verified READY on {show.url} "
+                        f"[Worker #{current_worker.worker_index}] ✅ Account PASSED on show URL ({show.url}) — "
+                        f"profile '{current_worker.profile.name}' "
                         f"(Controls: {len(controls)}, Add button: {bool(add_btn)}, Content: {bool(has_ticket_content)})"
                     )
                     if self.cdp_pool:
@@ -1321,15 +1371,17 @@ class EtixCheckEngine:
                     inc_info = await self.detector.get_block_incident_info(current_worker.page)
                     inc_msg = f" (Incident ID: {inc_info.get('incident_id')}, Timestamp: {inc_info.get('timestamp')})" if inc_info.get("incident_id") else ""
                     LOGGER.warning(
-                        f"[Worker #{current_worker.worker_index}] Hard DataDome block ('Access Temporarily Blocked'){inc_msg} "
-                        f"detected while awaiting controls for '{current_worker.profile.name}'. Executing deep storage wipe and hot-swapping..."
+                        f"[Worker #{current_worker.worker_index}] ❌ Account FAILED on show URL ({show.url}) — "
+                        f"Hard DataDome block ('Access Temporarily Blocked'){inc_msg} "
+                        f"for '{current_worker.profile.name}'. Fast-swapping..."
                     )
                     await self.reporter.save_dom_dump(
                         current_worker.page, show.name, prefix="blocked",
                         reason=f"DataDome Hard Block{inc_msg}"
                     )
                     await self.reporter.save_screenshot(current_worker.page, show.name, prefix="blocked")
-                    await deep_storage_wipe(current_worker.page)
+                    if not getattr(self.config, "recreate_profile_on_swap", True):
+                        await deep_storage_wipe(current_worker.page)
                     self.profile_manager.record_blocked_profile(
                         current_worker.profile, f"DataDome: Access Temporarily Blocked{inc_msg}"
                     )
