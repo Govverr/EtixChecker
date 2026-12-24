@@ -43,8 +43,71 @@ def _handle_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
         pass
 
 
+APP_USER_MODEL_ID = "EtixChecker.AdsPower.GUI.2026"
+APP_ICON_PATH = Path(__file__).resolve().parent / "icons" / "etix_robot_round.ico"
+
+
+def _set_windows_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> bool:
+    """
+    Assign an explicit Windows AppUserModelID before creating the Tk root window
+    so the Windows Taskbar displays the Etix Checker icon instead of the generic Python icon.
+    """
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        return True
+    except Exception:
+        return False
+
+
+def _apply_win32_taskbar_icon(hwnd: int, icon_path: Path) -> List[int]:
+    """
+    Set both ICON_BIG (taskbar / Alt+Tab) and ICON_SMALL (title bar) on a valid Win32 HWND.
+    Strictly ignores hwnd == 0 (HWND_DESKTOP) to avoid desktop/DWM issues.
+    """
+    if not sys.platform.startswith("win") or not hwnd or hwnd <= 0 or not icon_path.exists():
+        return []
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        SM_CXICON = 11
+        SM_CYICON = 12
+        SM_CXSMICON = 49
+        SM_CYSMICON = 50
+
+        big_w = user32.GetSystemMetrics(SM_CXICON) or 32
+        big_h = user32.GetSystemMetrics(SM_CYICON) or 32
+        small_w = user32.GetSystemMetrics(SM_CXSMICON) or 16
+        small_h = user32.GetSystemMetrics(SM_CYSMICON) or 16
+
+        icon_str = str(icon_path.resolve())
+        hicons: List[int] = []
+
+        hicon_big = user32.LoadImageW(None, icon_str, IMAGE_ICON, big_w, big_h, LR_LOADFROMFILE)
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+            hicons.append(hicon_big)
+
+        hicon_small = user32.LoadImageW(None, icon_str, IMAGE_ICON, small_w, small_h, LR_LOADFROMFILE)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+            hicons.append(hicon_small)
+
+        return hicons
+    except Exception:
+        return []
+
+
 if __name__ == "__main__":
     sys.excepthook = _handle_uncaught_exception
+    _set_windows_app_user_model_id()
 
 import customtkinter as ctk
 import pandas as pd
@@ -589,18 +652,17 @@ class EtixGuiApp(ctk.CTk):
     """Modern Dark Card Dashboard for Etix Checker."""
 
     def __init__(self) -> None:
+        _set_windows_app_user_model_id()
         super().__init__()
         self.title("Etix Checker 2026 — AdsPower Edition")
         self.geometry("1020x760")
         self.minsize(900, 640)
         self.configure(fg_color=COLOR_BG)
+        self._win_hicons: List[int] = []
 
-        icon_file = Path("icons/etix_robot_round.ico")
-        if icon_file.exists():
-            try:
-                self.iconbitmap(str(icon_file))
-            except Exception:
-                pass
+        self._apply_window_icon()
+        # Re-apply after CustomTkinter's internal 200ms titlebar icon timer & window realization
+        self.after(250, self._apply_window_icon)
 
         self.event_queue: queue.Queue = queue.Queue()
         self.is_running = False
@@ -622,6 +684,34 @@ class EtixGuiApp(ctk.CTk):
         self._refresh_proxy_tab_data()
         self._poll_queue()
         self.after(450, self._show_whats_new_if_needed)
+
+    def _apply_window_icon(self) -> None:
+        """Apply Etix Checker .ico to window titlebar, child dialogs, and Windows Taskbar."""
+        icon_file = APP_ICON_PATH if APP_ICON_PATH.exists() else Path("icons/etix_robot_round.ico")
+        if not icon_file.exists():
+            return
+        icon_str = str(icon_file.resolve())
+        try:
+            self.iconbitmap(default=icon_str)
+        except Exception:
+            pass
+        try:
+            self.iconbitmap(icon_str)
+        except Exception:
+            pass
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+                self.update_idletasks()
+                wid = self.winfo_id()
+                if wid:
+                    hwnd = ctypes.windll.user32.GetParent(wid) or wid
+                    if hwnd and hwnd > 0:
+                        hicons = _apply_win32_taskbar_icon(hwnd, icon_file)
+                        if hicons:
+                            self._win_hicons = hicons
+            except Exception:
+                pass
 
     def _show_whats_new_if_needed(self) -> None:
         """Show a one-time 'What's New' dialog on first launch after an update."""
