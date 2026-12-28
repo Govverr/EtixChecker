@@ -474,6 +474,29 @@ class TestGuiProxyFeatures(unittest.TestCase):
             pool_enabled.in_place_proxy_swap.assert_called_once_with(mock_worker, reason="test")
             mock_legacy_swap.assert_not_called()
 
+    def test_windows_taskbar_icon_helpers_and_hwnd_zero_guard(self):
+        """Verify AppUserModelID setup, icon path resolution, and HWND=0 safety guard."""
+        import gui_app
+
+        self.assertTrue(gui_app.APP_ICON_PATH.exists(), "icons/etix_robot_round.ico must exist")
+        # HWND=0 (HWND_DESKTOP) must strictly be rejected without calling Win32 APIs
+        self.assertEqual(gui_app._apply_win32_taskbar_icon(0, gui_app.APP_ICON_PATH), [])
+        self.assertEqual(gui_app._apply_win32_taskbar_icon(-1, gui_app.APP_ICON_PATH), [])
+
+        mock_shell32 = MagicMock()
+        mock_user32 = MagicMock()
+        mock_user32.GetSystemMetrics.side_effect = [32, 32, 16, 16]
+        mock_user32.LoadImageW.side_effect = [1001, 1002]
+        mock_windll = MagicMock(shell32=mock_shell32, user32=mock_user32)
+
+        with patch("sys.platform", "win32"), patch("ctypes.windll", mock_windll, create=True):
+            self.assertTrue(gui_app._set_windows_app_user_model_id("EtixChecker.Test"))
+            mock_shell32.SetCurrentProcessExplicitAppUserModelID.assert_called_once_with("EtixChecker.Test")
+
+            hicons = gui_app._apply_win32_taskbar_icon(123456, gui_app.APP_ICON_PATH)
+            self.assertEqual(hicons, [1001, 1002])
+            self.assertEqual(mock_user32.SendMessageW.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
